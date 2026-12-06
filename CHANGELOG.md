@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.0] - 2026-12-06
+
+### Bug Fixes
+- Build on the declared rust 1.85 again
+
+### Features
+- Frame tall or square, render files from disk, speak kilna's tongue
+
 ## [0.1.0] - 2026-11-18
 
 ### Bug Fixes

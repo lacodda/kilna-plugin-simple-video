@@ -18,7 +18,9 @@
 //!   "video_fade_in": 1.0,    // from black
 //!   "video_fade_out": 4.0,   // to black
 //!   "lead_in": 1.0,          // seconds of picture, and silence, before the sound
-//!   "tail": 2.0              // seconds of picture, and silence, after it
+//!   "tail": 2.0,             // seconds of picture, and silence, after it
+//!   "aspect": "9:16",        // the frame's shape: 16:9, 9:16 or 1:1
+//!   "fit": "blur"            // how the picture takes it: black, blur or crop
 //! }
 //! ```
 
@@ -26,6 +28,47 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::settings::Settings;
+use crate::words::Fault;
+
+/// The frame's shape (0.2.0): wide, tall or square. The preset says how
+/// large its short side is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+pub enum Aspect {
+    #[default]
+    #[serde(rename = "16:9")]
+    Wide,
+    #[serde(rename = "9:16")]
+    Tall,
+    #[serde(rename = "1:1")]
+    Square,
+}
+
+impl Aspect {
+    /// The frame, width by height, for a short side of `short` pixels.
+    pub fn frame(self, short: u32) -> (u32, u32) {
+        // The long side of a 16:9 frame, kept even: an encoder of 4:2:0
+        // takes no odd side.
+        let long = (short * 16 / 9) & !1;
+        match self {
+            Self::Wide => (long, short),
+            Self::Tall => (short, long),
+            Self::Square => (short, short),
+        }
+    }
+}
+
+/// How the picture takes a frame of another shape (0.2.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fit {
+    /// Fitted whole, over black.
+    #[default]
+    Black,
+    /// Fitted whole, over itself blurred to fill the frame.
+    Blur,
+    /// Filling the frame, what stands outside it cut away.
+    Crop,
+}
 
 /// The key the timeline is kept under in a work's `meta`.
 pub const META_KEY: &str = "simple_video";
@@ -42,18 +85,20 @@ pub struct Timeline {
     pub video_fade_out: Option<f64>,
     pub lead_in: Option<f64>,
     pub tail: Option<f64>,
+    pub aspect: Option<Aspect>,
+    pub fit: Option<Fit>,
 }
 
 impl Timeline {
     /// The timeline a work's `meta` keeps, or none. One that does not read is
     /// none, said by the caller: a render by the settings is better than no
     /// render.
-    pub fn of(meta: &Map<String, Value>) -> Result<Option<Self>, String> {
+    pub fn of(meta: &Map<String, Value>) -> Result<Option<Self>, Fault> {
         match meta.get(META_KEY) {
             None | Some(Value::Null) => Ok(None),
             Some(value) => serde_json::from_value(value.clone())
                 .map(Some)
-                .map_err(|cause| format!("the work's {META_KEY} does not read: {cause}")),
+                .map_err(|cause| Fault::BadTimeline(cause.to_string())),
         }
     }
 }
@@ -71,6 +116,8 @@ pub struct Plan {
     pub video_fade_out: f64,
     pub lead_in: f64,
     pub tail: f64,
+    pub aspect: Aspect,
+    pub fit: Fit,
 }
 
 impl Plan {
@@ -99,6 +146,8 @@ impl Plan {
             video_fade_out: at_least_zero(line.video_fade_out, settings.fade_out),
             lead_in: at_least_zero(line.lead_in, 0.0),
             tail: at_least_zero(line.tail, 0.0),
+            aspect: line.aspect.unwrap_or_default(),
+            fit: line.fit.unwrap_or_default(),
         }
     }
 
@@ -151,5 +200,31 @@ mod tests {
         let meta = json!({ "simple_video": { "trim_start": "soon" } });
         assert!(Timeline::of(meta.as_object().unwrap()).is_err());
         assert_eq!(Timeline::of(&Map::new()).unwrap(), None);
+        let meta = json!({ "simple_video": { "aspect": "4:3" } });
+        assert!(
+            matches!(
+                Timeline::of(meta.as_object().unwrap()),
+                Err(Fault::BadTimeline(_))
+            ),
+            "a shape the plugin does not frame is said, not guessed"
+        );
+    }
+
+    #[test]
+    fn the_shape_and_the_fit_are_read_and_unsaid_they_are_wide_over_black() {
+        let meta = json!({ "simple_video": { "aspect": "9:16", "fit": "blur" } });
+        let line = Timeline::of(meta.as_object().unwrap()).unwrap().unwrap();
+        let plan = Plan::new(10.0, &Settings::default(), Some(&line));
+        assert_eq!((plan.aspect, plan.fit), (Aspect::Tall, Fit::Blur));
+        let plain = Plan::new(10.0, &Settings::default(), None);
+        assert_eq!((plain.aspect, plain.fit), (Aspect::Wide, Fit::Black));
+    }
+
+    #[test]
+    fn a_frame_is_the_shape_at_the_presets_short_side() {
+        assert_eq!(Aspect::Wide.frame(1080), (1920, 1080));
+        assert_eq!(Aspect::Tall.frame(1080), (1080, 1920));
+        assert_eq!(Aspect::Square.frame(2160), (2160, 2160));
+        assert_eq!(Aspect::Wide.frame(2160), (3840, 2160));
     }
 }

@@ -3,8 +3,10 @@
 //! A kilna plugin: an executable named `kilna-plugin-*`, run once per call.
 //! `--manifest` says what it offers; `run` reads the invocation from stdin
 //! and either measures the work's track or renders its cover over its track
-//! with ffmpeg into `<title>.mp4` in the work's folder; it reports progress
-//! on stderr and answers on stdout. kilna itself never opens a video.
+//! with ffmpeg into `<title>.mp4` in the work's folder - or, for files from
+//! disk, into the file kilna names; it reports progress on stderr and answers
+//! on stdout, in the language kilna passes it. kilna itself never opens a
+//! video.
 
 mod analyze;
 mod ffmpeg;
@@ -12,6 +14,7 @@ mod protocol;
 mod render;
 mod settings;
 mod timeline;
+mod words;
 
 use std::io::Read;
 use std::path::Path;
@@ -19,6 +22,7 @@ use std::process::ExitCode;
 
 use protocol::{Invocation, Outcome, Subject};
 use settings::Settings;
+use words::{Fault, Language, Line};
 
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
@@ -51,10 +55,11 @@ fn main() -> ExitCode {
 }
 
 /// Print the manifest - unless ffmpeg is missing, said on stderr so kilna
-/// lists the plugin with the reason.
+/// lists the plugin with the reason. kilna names no language when it asks
+/// what a plugin is, so the reason is said in English.
 fn describe() -> ExitCode {
     if let Err(reason) = ffmpeg::find() {
-        eprintln!("{reason}");
+        eprintln!("{}", reason.said(Language::English));
         return ExitCode::FAILURE;
     }
     println!("{}", protocol::manifest(&Settings::default()));
@@ -62,7 +67,9 @@ fn describe() -> ExitCode {
 }
 
 /// One call: read, do, answer. A failure is answered as `error`, in words a
-/// person can act on, rather than as a crash.
+/// person can act on and in the language of the run, rather than as a crash.
+/// An invocation that does not read names no language, and is answered in
+/// English.
 fn run() -> Outcome {
     let mut input = String::new();
     if let Err(cause) = std::io::stdin().read_to_string(&mut input) {
@@ -72,75 +79,76 @@ fn run() -> Outcome {
         Ok(invocation) => invocation,
         Err(cause) => return failed(format!("the invocation does not read: {cause}")),
     };
-    let tools = match ffmpeg::find() {
-        Ok(tools) => tools,
-        Err(reason) => return failed(reason),
-    };
-    let settings = Settings::from(&invocation.settings);
-    match invocation.command.as_str() {
-        "analyze_audio" => measure(&invocation.subject, &settings, &tools),
-        "render" | "render_headless" => make(&invocation.subject, &settings, &tools),
-        other => failed(format!("there is no command \"{other}\" here")),
-    }
+    let language = Language::of(invocation.language.as_deref());
+    let done = ffmpeg::find().and_then(|tools| {
+        let settings = Settings::from(&invocation.settings);
+        match invocation.command.as_str() {
+            "analyze_audio" => measure(&invocation.subject, &settings, &tools, language),
+            "render" | "render_headless" => make(&invocation.subject, &settings, &tools, language),
+            other => Err(Fault::NoCommand(other.to_owned())),
+        }
+    });
+    done.unwrap_or_else(|fault| failed(fault.said(language)))
 }
 
 /// Measure the work's track and keep what was found in its fields.
-fn measure(subject: &Subject, settings: &Settings, tools: &ffmpeg::Tools) -> Outcome {
+fn measure(
+    subject: &Subject,
+    settings: &Settings,
+    tools: &ffmpeg::Tools,
+    language: Language,
+) -> Result<Outcome, Fault> {
     let track = match render::sources(subject) {
         Ok((_, track)) => track,
         // A track with no cover yet is still a track to measure.
-        Err(_) => match subject.file_path() {
-            Some(path) => path.into(),
-            None => return failed("the work has no finished track to measure".into()),
-        },
+        Err(_) => subject.file_path().ok_or(Fault::NoTrackToMeasure)?.into(),
     };
-    protocol::progress(0.0, "Measuring the loudness");
-    match analyze::measure(tools, Path::new(&track), settings.loudness) {
-        Ok(found) => {
-            protocol::progress(1.0, "Done");
-            let mut meta = serde_json::Map::new();
-            meta.insert(
-                "audio_loudness".into(),
-                serde_json::to_value(&found).unwrap_or_default(),
-            );
-            Outcome {
-                message: Some(format!(
-                    "{:.1} LUFS, peak {:.1} dBTP: {:+.1} dB to {} LUFS",
-                    found.integrated_lufs, found.true_peak, found.gain_to_target, found.target
-                )),
-                meta,
-                ..Outcome::default()
+    protocol::progress(0.0, &Line::Measuring.said(language));
+    let found = analyze::measure(tools, Path::new(&track), settings.loudness)?;
+    protocol::progress(1.0, &Line::Done.said(language));
+    let mut meta = serde_json::Map::new();
+    meta.insert(
+        "audio_loudness".into(),
+        serde_json::to_value(&found).unwrap_or_default(),
+    );
+    Ok(Outcome {
+        message: Some(
+            Line::Measured {
+                lufs: found.integrated_lufs,
+                peak: found.true_peak,
+                gain: found.gain_to_target,
+                target: found.target,
             }
-        }
-        Err(reason) => failed(reason),
-    }
+            .said(language),
+        ),
+        meta,
+        ..Outcome::default()
+    })
 }
 
-/// Render the work's video into its folder.
-fn make(subject: &Subject, settings: &Settings, tools: &ffmpeg::Tools) -> Outcome {
-    protocol::progress(0.0, "Rendering");
-    let made = render::render(subject, settings, tools, &mut |share| {
-        protocol::progress(share, "Rendering");
-    });
-    match made {
-        Ok(file) => {
-            protocol::progress(1.0, "Done");
-            let name = file
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let length = ffmpeg::length(tools, &file).ok();
-            Outcome {
-                message: Some(match length {
-                    Some(seconds) => format!("Rendered {name}: {}", clock(seconds)),
-                    None => format!("Rendered {name}"),
-                }),
-                files: vec![file.to_string_lossy().into_owned()],
-                ..Outcome::default()
-            }
-        }
-        Err(reason) => failed(reason),
-    }
+/// Render the work's video into its folder, or into the file kilna names.
+fn make(
+    subject: &Subject,
+    settings: &Settings,
+    tools: &ffmpeg::Tools,
+    language: Language,
+) -> Result<Outcome, Fault> {
+    let rendering = Line::Rendering.said(language);
+    protocol::progress(0.0, &rendering);
+    let file = render::render(subject, settings, tools, &mut |share| {
+        protocol::progress(share, &rendering);
+    })?;
+    protocol::progress(1.0, &Line::Done.said(language));
+    let name = file
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let clock = ffmpeg::length(tools, &file).ok().map(clock);
+    Ok(Outcome {
+        message: Some(Line::Rendered { name: &name, clock }.said(language)),
+        files: vec![file.to_string_lossy().into_owned()],
+        ..Outcome::default()
+    })
 }
 
 fn failed(reason: String) -> Outcome {

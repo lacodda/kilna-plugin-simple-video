@@ -7,6 +7,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::ffmpeg::{self, Tools};
+use crate::words::Fault;
 
 /// What was measured of a track.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -26,7 +27,7 @@ pub struct Loudness {
 }
 
 /// Measure `track` against `target` LUFS.
-pub fn measure(tools: &Tools, track: &Path, target: f64) -> Result<Loudness, String> {
+pub fn measure(tools: &Tools, track: &Path, target: f64) -> Result<Loudness, Fault> {
     let duration = ffmpeg::length(tools, track)?;
     let said = ffmpeg::said(
         tools,
@@ -44,26 +45,24 @@ pub fn measure(tools: &Tools, track: &Path, target: f64) -> Result<Loudness, Str
 }
 
 /// The findings `loudnorm` prints: the last JSON object of what ffmpeg said.
-pub fn read(said: &str, duration: f64, target: f64) -> Result<Loudness, String> {
-    let start = said
-        .rfind('{')
-        .ok_or("ffmpeg measured nothing: no loudness came back")?;
+pub fn read(said: &str, duration: f64, target: f64) -> Result<Loudness, Fault> {
+    let start = said.rfind('{').ok_or(Fault::NoMeasure)?;
     let end = said[start..]
         .find('}')
         .map(|at| start + at + 1)
-        .ok_or("ffmpeg's measure does not read")?;
+        .ok_or(Fault::NoMeasure)?;
     let found: serde_json::Value = serde_json::from_str(&said[start..end])
-        .map_err(|cause| format!("ffmpeg's measure does not read: {cause}"))?;
+        .map_err(|cause| Fault::BadMeasure(cause.to_string()))?;
     // loudnorm says its numbers as strings, and "-inf" for silence.
-    let number = |key: &str| -> Result<f64, String> {
+    let number = |key: &str| -> Result<f64, Fault> {
         let text = found[key]
             .as_str()
-            .ok_or_else(|| format!("ffmpeg's measure has no {key}"))?;
+            .ok_or_else(|| Fault::BadMeasure(key.to_owned()))?;
         text.trim()
             .parse::<f64>()
             .ok()
             .filter(|value| value.is_finite())
-            .ok_or_else(|| "the track is silent: there is no loudness to measure".to_owned())
+            .ok_or(Fault::Silent)
     };
     let integrated = number("input_i")?;
     Ok(Loudness {
@@ -107,6 +106,6 @@ mod tests {
     #[test]
     fn a_silent_track_is_said_rather_than_measured_as_infinity() {
         let silent = SAID.replace("\"-18.24\"", "\"-inf\"");
-        assert!(read(&silent, 3.0, -14.0).unwrap_err().contains("silent"));
+        assert_eq!(read(&silent, 3.0, -14.0).unwrap_err(), Fault::Silent);
     }
 }

@@ -6,13 +6,14 @@
 
 use serde_json::{Map, Value};
 
-/// Where the video goes out: a stream's 1080p, quick to make, or a 4K master.
+/// Where the video goes out: a stream's 1080p, quick to make, or a 4K master -
+/// wide, tall or square, as the work's timeline says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
-    /// 1920x1080, ultrafast, AAC at 192k, a fade-out at the end.
+    /// 1080 on the short side, ultrafast, AAC at 192k, a fade-out at the end.
     Stream,
-    /// 3840x2160, a slower encode, AAC at 320k, the index at the front of the
-    /// file so it plays before it has all arrived.
+    /// 2160 on the short side, a slower encode, AAC at 320k, the index at the
+    /// front of the file so it plays before it has all arrived.
     Quality,
 }
 
@@ -24,11 +25,12 @@ impl Preset {
         }
     }
 
-    /// The frame, width by height.
-    pub fn frame(self) -> (u32, u32) {
+    /// The frame's short side, in pixels: the height of a wide frame, the
+    /// width of a tall one, either of a square (see `timeline::Aspect`).
+    pub fn short_side(self) -> u32 {
         match self {
-            Self::Stream => (1920, 1080),
-            Self::Quality => (3840, 2160),
+            Self::Stream => 1080,
+            Self::Quality => 2160,
         }
     }
 

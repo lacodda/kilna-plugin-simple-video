@@ -5,7 +5,10 @@
 //! work travels with its folder, its finished file, its cover, its `meta` and
 //! the works it is made from; a command may run for a long time, report
 //! progress on stderr and name the files it made. The settings the manifest
-//! declares are drawn by kilna and handed over with every run.
+//! declares are drawn by kilna and handed over with every run. Since kilna
+//! 0.176 a run also names the language the window speaks, and the subject
+//! may be files from disk rather than a work - a picture, a track and the
+//! file the video is saved as.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -101,9 +104,9 @@ pub fn manifest(now: &Settings) -> Value {
         "protocol_version": PROTOCOL_VERSION,
         "name": "simple-video",
         "version": env!("CARGO_PKG_VERSION"),
-        "description": "Renders a simple video: the work's cover - a picture or a loop - over its track, framed, faded, at a stream's 1080p or a 4K master.",
+        "description": "Renders a simple video: the work's cover - a picture or a loop - over its track, framed wide, tall or square, faded, at a stream's 1080p or a 4K master.",
         "descriptions": {
-            "ru": "Собирает простое видео: обложка работы - картинка или петля - поверх её трека, в кадре, с затуханиями, в 1080p для стриминга или 4K-мастером."
+            "ru": "Собирает простое видео: обложка работы - картинка или петля - поверх её трека, в широком, высоком или квадратном кадре, с затуханиями, в 1080p для стриминга или 4K-мастером."
         },
         "commands": [{
             "key": "analyze_audio",
@@ -142,6 +145,10 @@ pub struct Invocation {
     /// What was set for this plugin in kilna, or the manifest's defaults.
     #[serde(default)]
     pub settings: Map<String, Value>,
+    /// The language kilna's window speaks, `en` or `ru` (kilna 0.176): what
+    /// the plugin says is said in it.
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 /// The work a command runs on - only what a renderer reads of it.
@@ -168,6 +175,11 @@ pub struct Subject {
     /// on the work's Files tab rather than in its folder.
     #[serde(default)]
     pub files: Vec<Attached>,
+    /// The file the video is saved as, whole (kilna 0.176): named when the
+    /// render is of files from disk to a file the person chose, rather than
+    /// into a work's folder.
+    #[serde(default)]
+    pub save_as: Option<String>,
 }
 
 /// A file attached to a work.
@@ -294,9 +306,12 @@ mod tests {
                 "donors": [{ "id": "w-0", "title": "Song", "kind": "song", "folder": null, "file": null }],
                 "files": [{ "kind": "attachment", "path": "C:/space/media/a1.wav", "name": "mix.wav" }]
             },
-            "settings": { "preset": "quality" }
+            "settings": { "preset": "quality" },
+            "language": "ru"
         });
         let invocation: Invocation = serde_json::from_value(written).unwrap();
+        assert_eq!(invocation.language.as_deref(), Some("ru"));
+        assert_eq!(invocation.subject.save_as, None);
         assert_eq!(
             invocation.subject.file_path(),
             Some("C:/space/media/w-1/mix.wav")

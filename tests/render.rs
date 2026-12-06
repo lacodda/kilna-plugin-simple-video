@@ -131,3 +131,72 @@ fn a_picture_over_a_tone_renders_and_the_tone_is_measured() {
     assert_eq!(loudness["target"], -14.0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Files from disk, as kilna's Tools screen hands them over: a picture, a
+/// track and the file to save the video as - framed tall over the picture's
+/// own blur, and the plugin answering in the language kilna named.
+#[test]
+#[ignore = "needs ffmpeg on the PATH"]
+fn files_from_disk_render_tall_over_their_blur_into_the_file_named() {
+    let dir = scratch("files");
+    let cover = dir.join("wide.png");
+    let track = dir.join("tone.wav");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=1280x720",
+        "-frames:v",
+        "1",
+        cover.to_str().unwrap(),
+    ]);
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=330:duration=3",
+        track.to_str().unwrap(),
+    ]);
+    let save_as = dir.join("out").join("tall cut.mp4");
+
+    let outcome = run(&json!({
+        "command": "render",
+        "target": "work",
+        "subject": {
+            "title": "tone",
+            "cover": cover.to_str().unwrap(),
+            "file": track.to_str().unwrap(),
+            "meta": { "simple_video": { "aspect": "9:16", "fit": "blur" } },
+            "save_as": save_as.to_str().unwrap()
+        },
+        "settings": { "preset": "stream", "fade_out": 0 },
+        "language": "ru"
+    }));
+    assert!(outcome.get("error").is_none(), "{outcome}");
+    assert_eq!(
+        PathBuf::from(outcome["files"][0].as_str().unwrap()),
+        save_as,
+        "the file kilna named, its folder made"
+    );
+    assert!(
+        outcome["message"].as_str().unwrap().starts_with("Собрано"),
+        "{outcome}"
+    );
+    assert_eq!(
+        probe(&save_as, "stream=width,height").lines().next(),
+        Some("1080x1920")
+    );
+
+    let refused = run(&json!({
+        "command": "render",
+        "target": "work",
+        "subject": { "title": "tone", "file": track.to_str().unwrap() },
+        "settings": {},
+        "language": "ru"
+    }));
+    assert!(
+        refused["error"].as_str().unwrap().contains("обложки"),
+        "{refused}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -9,6 +9,8 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::words::Fault;
+
 /// The two tools a render needs.
 pub struct Tools {
     pub ffmpeg: PathBuf,
@@ -16,10 +18,9 @@ pub struct Tools {
 }
 
 /// Find both on the PATH, or say which is missing.
-pub fn find() -> Result<Tools, String> {
-    let ffmpeg =
-        on_path("ffmpeg").ok_or("ffmpeg is not on the PATH; install it and start kilna again")?;
-    let ffprobe = on_path("ffprobe").ok_or("ffprobe is not on the PATH; it comes with ffmpeg")?;
+pub fn find() -> Result<Tools, Fault> {
+    let ffmpeg = on_path("ffmpeg").ok_or(Fault::NoFfmpeg)?;
+    let ffprobe = on_path("ffprobe").ok_or(Fault::NoFfprobe)?;
     Ok(Tools { ffmpeg, ffprobe })
 }
 
@@ -49,7 +50,7 @@ pub fn command(program: &Path) -> Command {
 }
 
 /// How long a file runs, in seconds.
-pub fn length(tools: &Tools, path: &Path) -> Result<f64, String> {
+pub fn length(tools: &Tools, path: &Path) -> Result<f64, Fault> {
     let output = command(&tools.ffprobe)
         .args([
             "-v",
@@ -61,7 +62,10 @@ pub fn length(tools: &Tools, path: &Path) -> Result<f64, String> {
         ])
         .arg(path)
         .output()
-        .map_err(|cause| format!("could not run ffprobe: {cause}"))?;
+        .map_err(|cause| Fault::CannotRun {
+            tool: "ffprobe",
+            cause: cause.to_string(),
+        })?;
     String::from_utf8_lossy(&output.stdout)
         .trim()
         .parse()
@@ -75,31 +79,37 @@ pub fn length(tools: &Tools, path: &Path) -> Result<f64, String> {
                 .find(|line| !line.trim().is_empty())
                 .map(|line| line.rsplit(": ").next().unwrap_or(line).trim().to_owned())
                 .unwrap_or_default();
-            if reason.is_empty() {
-                format!("ffprobe could not say how long {} runs", path.display())
-            } else {
-                format!("ffprobe could not read {}: {reason}", path.display())
+            Fault::NoLength {
+                path: path.display().to_string(),
+                reason,
             }
         })
 }
 
 /// Run ffmpeg with `args` and hand back everything it said on stderr - what
 /// a measuring filter prints its findings to.
-pub fn said(tools: &Tools, args: &[String]) -> Result<String, String> {
+pub fn said(tools: &Tools, args: &[String]) -> Result<String, Fault> {
     let output = command(&tools.ffmpeg)
         .args(["-hide_banner", "-nostats"])
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .map_err(|cause| format!("could not run ffmpeg: {cause}"))?;
+        .map_err(|cause| Fault::CannotRun {
+            tool: "ffmpeg",
+            cause: cause.to_string(),
+        })?;
     let said = String::from_utf8_lossy(&output.stderr).into_owned();
     if output.status.success() {
         Ok(said)
     } else {
         let tail: Vec<&str> = said.lines().rev().take(12).collect();
-        Err(format!(
-            "ffmpeg failed: {}",
-            tail.into_iter().rev().collect::<Vec<_>>().join("\n").trim()
+        Err(Fault::Failed(
+            tail.into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_owned(),
         ))
     }
 }
@@ -107,7 +117,7 @@ pub fn said(tools: &Tools, args: &[String]) -> Result<String, String> {
 /// Run ffmpeg with `args`, telling `on_time` how many seconds of the output
 /// are written as it goes. The tail of what ffmpeg said is the error when it
 /// fails.
-pub fn run(tools: &Tools, args: &[String], on_time: &mut dyn FnMut(f64)) -> Result<(), String> {
+pub fn run(tools: &Tools, args: &[String], on_time: &mut dyn FnMut(f64)) -> Result<(), Fault> {
     let mut child = command(&tools.ffmpeg)
         .args(["-hide_banner", "-nostats", "-progress", "pipe:1", "-y"])
         .args(args)
@@ -115,7 +125,10 @@ pub fn run(tools: &Tools, args: &[String], on_time: &mut dyn FnMut(f64)) -> Resu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|cause| format!("could not run ffmpeg: {cause}"))?;
+        .map_err(|cause| Fault::CannotRun {
+            tool: "ffmpeg",
+            cause: cause.to_string(),
+        })?;
 
     // What ffmpeg says on stderr, read beside its progress so neither pipe
     // fills and stalls it; only the tail is kept.
@@ -142,13 +155,14 @@ pub fn run(tools: &Tools, args: &[String], on_time: &mut dyn FnMut(f64)) -> Resu
             }
         }
     }
-    let status = child
-        .wait()
-        .map_err(|cause| format!("ffmpeg could not be waited on: {cause}"))?;
+    let status = child.wait().map_err(|cause| Fault::CannotRun {
+        tool: "ffmpeg",
+        cause: cause.to_string(),
+    })?;
     let said = said.join().unwrap_or_default();
     if status.success() {
         Ok(())
     } else {
-        Err(format!("ffmpeg failed: {}", said.trim()))
+        Err(Fault::Failed(said.trim().to_owned()))
     }
 }

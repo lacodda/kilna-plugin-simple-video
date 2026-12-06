@@ -1,13 +1,15 @@
 //! A simple video made with ffmpeg: a picture - or a short loop, played over
-//! and over - for as long as the track plays, framed in the preset's frame
-//! over black, with its fades, and the file put in the work's folder.
+//! and over - for as long as the track plays, framed wide, tall or square
+//! over black, over itself blurred or cropped to fill, with its fades, and
+//! the file put in the work's folder or where kilna names.
 
 use std::path::{Path, PathBuf};
 
 use crate::ffmpeg::{self, Tools};
 use crate::protocol::Subject;
 use crate::settings::Settings;
-use crate::timeline::{Plan, Timeline};
+use crate::timeline::{Fit, Plan, Timeline};
+use crate::words::Fault;
 
 /// Files a picture can be.
 const STILLS: [&str; 6] = ["jpg", "jpeg", "png", "webp", "bmp", "gif"];
@@ -34,15 +36,12 @@ pub enum Picture {
 /// and its finished file when that is a track, or else the newest track
 /// attached to it, or else the first work it is made from whose finished
 /// file is one.
-pub fn sources(subject: &Subject) -> Result<(Picture, PathBuf), String> {
-    let cover = subject
-        .cover
-        .as_deref()
-        .ok_or("the work has no cover to show: set one on its Cover tab")?;
+pub fn sources(subject: &Subject) -> Result<(Picture, PathBuf), Fault> {
+    let cover = subject.cover.as_deref().ok_or(Fault::NoCover)?;
     let picture = match extension(cover).as_str() {
         ext if STILLS.contains(&ext) => Picture::Still(PathBuf::from(cover)),
         ext if LOOPS.contains(&ext) => Picture::Loop(PathBuf::from(cover)),
-        _ => return Err(format!("{cover} is neither a picture nor a loop")),
+        _ => return Err(Fault::NotAPicture(cover.to_owned())),
     };
     let is_track = |path: &&str| TRACKS.contains(&extension(path).as_str());
     let track = subject
@@ -67,20 +66,30 @@ pub fn sources(subject: &Subject) -> Result<(Picture, PathBuf), String> {
                 .filter_map(|donor| donor.path())
                 .find(is_track)
         })
-        .ok_or("neither the work nor what it is made from has a finished track")?;
+        .ok_or(Fault::NoTrack)?;
     Ok((picture, PathBuf::from(track)))
 }
 
-/// The file a work's video goes to: its title, in its folder - or in the
-/// folder the settings name for a work kilna names none for.
-pub fn output(subject: &Subject, settings: &Settings) -> Result<PathBuf, String> {
+/// The file a work's video goes to: the file kilna names, when it names one
+/// (`save_as`, kilna 0.176's Tools screen); else its title, in its folder -
+/// or in the folder the settings name for a work kilna names none for.
+pub fn output(subject: &Subject, settings: &Settings) -> Result<PathBuf, Fault> {
+    if let Some(file) = subject.save_as.as_deref().map(str::trim)
+        && !file.is_empty()
+    {
+        let file = PathBuf::from(file);
+        // A name with no ending would leave ffmpeg guessing the container.
+        return Ok(if file.extension().is_none() {
+            file.with_extension("mp4")
+        } else {
+            file
+        });
+    }
     let folder = subject
         .folder
         .as_deref()
         .or_else(|| (!settings.output.is_empty()).then_some(settings.output.as_str()))
-        .ok_or(
-            "the work has no folder to put the video in: choose the workspace's media folder in kilna, or a folder for such videos in this plugin's settings",
-        )?;
+        .ok_or(Fault::NoFolder)?;
     Ok(Path::new(folder).join(format!("{}.mp4", file_name(&subject.title))))
 }
 
@@ -142,13 +151,8 @@ pub fn args(
     args.push(track.to_string_lossy().into_owned());
 
     let total = plan.total();
-    let (width, height) = settings.preset.frame();
-    let mut video = vec![
-        format!("scale={width}:{height}:force_original_aspect_ratio=decrease"),
-        format!("pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"),
-        "setsar=1".to_owned(),
-        format!("fps={}", settings.fps),
-    ];
+    let (width, height) = plan.aspect.frame(settings.preset.short_side());
+    let mut video = vec!["setsar=1".to_owned(), format!("fps={}", settings.fps)];
     if plan.video_fade_in > 0.0 {
         video.push(format!("fade=t=in:st=0:d={}", secs(plan.video_fade_in)));
     }
@@ -190,7 +194,12 @@ pub fn args(
     // The sound is held for the whole video, the tail silent.
     audio.push(format!("apad=whole_dur={}", secs(total)));
 
-    let filter = format!("[0:v]{}[v];[1:a]{}[a]", video.join(","), audio.join(","));
+    let filter = format!(
+        "{}{}[v];[1:a]{}[a]",
+        framing(width, height, plan.fit),
+        video.join(","),
+        audio.join(",")
+    );
     args.extend([
         "-filter_complex".to_owned(),
         filter,
@@ -223,6 +232,39 @@ pub fn args(
     args
 }
 
+/// The start of the picture's chain: the input taken into a frame of
+/// `width` by `height`, ending where the rest of the chain - its rate, its
+/// fades - follows on with a comma.
+///
+/// Over black, the picture is fitted whole and the rest padded; cropped, it
+/// fills the frame and what stands outside is cut away; over its blur, it is
+/// fitted whole over a copy of itself that fills the frame, blurred by a
+/// twenty-seventh of the short side - forty pixels at 1080 - so the copy is
+/// colour and light, never a second picture.
+fn framing(width: u32, height: u32, fit: Fit) -> String {
+    match fit {
+        Fit::Black => format!(
+            "[0:v]scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+        ),
+        Fit::Crop => format!(
+            "[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
+        ),
+        Fit::Blur => {
+            let sigma = width.min(height) / BLUR_SHARE;
+            format!(
+                "[0:v]split=2[back][front];\
+                 [back]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},gblur=sigma={sigma}[blurred];\
+                 [front]scale={width}:{height}:force_original_aspect_ratio=decrease[fitted];\
+                 [blurred][fitted]overlay=(W-w)/2:(H-h)/2,"
+            )
+        }
+    }
+}
+
+/// The share of the frame's short side the blur behind a fitted picture
+/// spreads over: kilna's preview blurs by the same share.
+const BLUR_SHARE: u32 = 27;
+
 /// Render the work's video into its folder, telling how far along it is.
 /// The file made comes back.
 pub fn render(
@@ -230,18 +272,22 @@ pub fn render(
     settings: &Settings,
     tools: &Tools,
     on_share: &mut dyn FnMut(f64),
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, Fault> {
     let (picture, track) = sources(subject)?;
     let out = output(subject, settings)?;
     let timeline = Timeline::of(&subject.meta)?;
     let length = ffmpeg::length(tools, &track)?;
     let plan = Plan::new(length, settings, timeline.as_ref());
     if plan.sound <= 0.0 {
-        return Err("the timeline leaves nothing of the track to play".into());
+        return Err(Fault::NothingToPlay);
     }
-    if let Some(folder) = out.parent() {
-        std::fs::create_dir_all(folder)
-            .map_err(|cause| format!("could not make {}: {cause}", folder.display()))?;
+    if let Some(folder) = out.parent()
+        && !folder.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(folder).map_err(|cause| Fault::CannotMake {
+            folder: folder.display().to_string(),
+            cause: cause.to_string(),
+        })?;
     }
     let total = plan.total();
     let args = args(&picture, &track, &out, &plan, settings);
@@ -273,7 +319,7 @@ mod tests {
             said.starts_with("-loop 1 -framerate 1 -i cover.png -t 200 -i mix.wav"),
             "{said}"
         );
-        assert!(said.contains("scale=1920:1080:force_original_aspect_ratio=decrease"));
+        assert!(said.contains("[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=30"), "{said}");
         assert!(said.contains("fps=30"));
         assert!(said.contains("fade=t=out:st=194:d=6"), "{said}");
         assert!(said.contains("afade=t=out:st=194:d=6"), "{said}");
@@ -364,12 +410,97 @@ mod tests {
         );
     }
 
+    /// A tall frame over the picture's own blur: the picture is split, one
+    /// copy fills the frame and is blurred, the other is fitted over it -
+    /// and a crop fills the frame and cuts the rest.
+    #[test]
+    fn a_tall_frame_takes_the_picture_over_its_blur_or_cropped() {
+        let line = Timeline {
+            aspect: Some(crate::timeline::Aspect::Tall),
+            fit: Some(Fit::Blur),
+            ..Timeline::default()
+        };
+        let plan = Plan::new(30.0, &Settings::default(), Some(&line));
+        let said = joined(&args(
+            &Picture::Still("cover.png".into()),
+            Path::new("mix.wav"),
+            Path::new("Song.mp4"),
+            &plan,
+            &Settings::default(),
+        ));
+        assert!(said.contains("[0:v]split=2[back][front];"), "{said}");
+        assert!(
+            said.contains("[back]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=40[blurred];"),
+            "{said}"
+        );
+        assert!(
+            said.contains("[front]scale=1080:1920:force_original_aspect_ratio=decrease[fitted];"),
+            "{said}"
+        );
+        assert!(
+            said.contains("[blurred][fitted]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30"),
+            "{said}"
+        );
+        assert!(!said.contains("color=black"), "no black around it: {said}");
+
+        let line = Timeline {
+            aspect: Some(crate::timeline::Aspect::Square),
+            fit: Some(Fit::Crop),
+            ..Timeline::default()
+        };
+        let settings = Settings {
+            preset: Preset::Quality,
+            ..Settings::default()
+        };
+        let plan = Plan::new(30.0, &settings, Some(&line));
+        let said = joined(&args(
+            &Picture::Loop("loop.mp4".into()),
+            Path::new("mix.wav"),
+            Path::new("Song.mp4"),
+            &plan,
+            &settings,
+        ));
+        assert!(
+            said.contains(
+                "[0:v]scale=2160:2160:force_original_aspect_ratio=increase,crop=2160:2160,setsar=1"
+            ),
+            "{said}"
+        );
+        assert!(
+            !said.contains("color=black") && !said.contains("gblur"),
+            "{said}"
+        );
+    }
+
+    /// A file kilna names is where the video goes, whatever the work's
+    /// folder; a name with no ending is given the container's.
+    #[test]
+    fn a_file_kilna_names_is_where_the_video_goes() {
+        let subject: Subject = serde_json::from_value(serde_json::json!({
+            "title": "Clip",
+            "folder": "D:/works/w-1",
+            "save_as": "E:/out/Final cut.mp4"
+        }))
+        .unwrap();
+        assert_eq!(
+            output(&subject, &Settings::default()).unwrap(),
+            PathBuf::from("E:/out/Final cut.mp4")
+        );
+        let bare: Subject =
+            serde_json::from_value(serde_json::json!({ "title": "Clip", "save_as": "E:/out/cut" }))
+                .unwrap();
+        assert_eq!(
+            output(&bare, &Settings::default()).unwrap(),
+            PathBuf::from("E:/out/cut.mp4")
+        );
+    }
+
     #[test]
     fn a_work_with_no_folder_renders_into_the_folder_the_settings_name() {
         let subject: Subject =
             serde_json::from_value(serde_json::json!({ "title": "Clip" })).unwrap();
         let refused = output(&subject, &Settings::default()).unwrap_err();
-        assert!(refused.contains("media folder"), "{refused}");
+        assert_eq!(refused, Fault::NoFolder);
         let settings = Settings {
             output: "D:/renders".into(),
             ..Settings::default()

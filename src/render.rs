@@ -74,8 +74,11 @@ pub fn sources(subject: &Subject) -> Result<(Picture, PathBuf), Fault> {
 /// (`save_as`, kilna 0.176's Tools screen); else its title, in its folder -
 /// or in the folder the settings name for a work kilna names none for.
 pub fn output(subject: &Subject, settings: &Settings) -> Result<PathBuf, Fault> {
-    if let Some(file) = subject.save_as.as_deref().map(str::trim)
-        && !file.is_empty()
+    if let Some(file) = subject
+        .save_as
+        .as_deref()
+        .map(str::trim)
+        .filter(|file| !file.is_empty())
     {
         let file = PathBuf::from(file);
         // A name with no ending would leave ffmpeg guessing the container.
@@ -281,9 +284,7 @@ pub fn render(
     if plan.sound <= 0.0 {
         return Err(Fault::NothingToPlay);
     }
-    if let Some(folder) = out.parent()
-        && !folder.as_os_str().is_empty()
-    {
+    if let Some(folder) = out.parent().filter(|folder| !folder.as_os_str().is_empty()) {
         std::fs::create_dir_all(folder).map_err(|cause| Fault::CannotMake {
             folder: folder.display().to_string(),
             cause: cause.to_string(),

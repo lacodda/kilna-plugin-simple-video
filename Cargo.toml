@@ -1,6 +1,6 @@
 [package]
 name = "kilna-plugin-simple-video"
-version = "0.1.0"
+version = "0.2.0"
 description = "Renders a simple video for kilna: a picture or a loop over a track, at a stream's 1080p or a 4K master, with fades and the loudness a platform wants."
 authors = ["Kirill Lakhtachev <lahtachev@gmail.com>"]
 license = "MIT"

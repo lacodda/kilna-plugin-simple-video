@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.3.0] - 2026-12-23
+
+### Features
+- Say where the plugin is developed, for kilna to tell of a newer one
+
 ## [0.2.0] - 2026-12-06
 
 ### Bug Fixes

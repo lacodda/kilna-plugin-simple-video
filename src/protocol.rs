@@ -104,6 +104,7 @@ pub fn manifest(now: &Settings) -> Value {
         "protocol_version": PROTOCOL_VERSION,
         "name": "simple-video",
         "version": env!("CARGO_PKG_VERSION"),
+        "repository": env!("CARGO_PKG_REPOSITORY"),
         "description": "Renders a simple video: the work's cover - a picture or a loop - over its track, framed wide, tall or square, faded, at a stream's 1080p or a 4K master.",
         "descriptions": {
             "ru": "Собирает простое видео: обложка работы - картинка или петля - поверх её трека, в широком, высоком или квадратном кадре, с затуханиями, в 1080p для стриминга или 4K-мастером."
